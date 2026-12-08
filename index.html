@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Kartenmerker</title>
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bagel+Fat+One&family=Figtree:wght@400;500;600;700&display=swap">
@@ -397,7 +397,7 @@ button,.card,.btn{touch-action:manipulation;-webkit-tap-highlight-color:transpar
       <p><b>CABO:</b> Glaubst du, die niedrigste Summe zu haben, rufe CABO statt zu ziehen. Alle anderen haben noch genau einen Zug, dann endet die Runde. Die Runde endet auch, sobald der Stapel leer ist.</p>
       <p><b>Wertung:</b> Jeder bekommt die Summe seiner Karten. Hat der CABO-Rufer die niedrigste Summe (auch gleichauf), bekommt er 0 Punkte. Sonst bekommt er seine Summe plus 10. Kamikaze: Wer am Ende genau zwei 13er und zwei 12er und sonst nichts hat, bekommt 0 Punkte, alle anderen bekommen 50.</p>
       <p><b>Spielende:</b> Sobald jemand mehr als 100 Punkte hat, gewinnt, wer die wenigsten hat. Bei genau 100 Punkten fällst du einmal pro Spiel auf 50 zurück.</p>
-      <p><b>Online:</b> Der Gastgeber erstellt eine Partie und gibt den Code weiter. Die Browser verbinden sich direkt miteinander, der Gastgeber muss die Seite offen lassen. Bis zu 4 Spieler, freie Plätze kann der Computer füllen. Alle Karten werden vom Gastgeber gemischt und verwaltet. Wer sich mit den Entwicklerwerkzeugen des Browsers auskennt, könnte die Nachrichten mitlesen. Das Spiel ist für Runden unter Freunden gedacht.</p>
+      <p><b>Online:</b> Der Gastgeber erstellt eine Partie und gibt den Code weiter. Die Nachrichten laufen über öffentliche Vermittlungsserver im Internet, der Gastgeber muss die Seite offen lassen. Bis zu 4 Spieler, freie Plätze kann der Computer füllen. Alle Karten werden vom Gastgeber gemischt und verwaltet. Wer den Code errät, könnte die Nachrichten mitlesen. Das Spiel ist für Runden unter Freunden gedacht.</p>
     </div>
   </details>
 
@@ -886,72 +886,91 @@ const Host=(function(){
 </script>
 
 <script id="net">
-/* Verbindung ohne Claude: Browser sprechen direkt miteinander (PeerJS). Der Gastgeber ist die Gegenstelle aller Mitspieler. */
+/* Verbindung ohne Claude: Nachrichten laufen über öffentliche MQTT-Broker (WebSocket, TLS). Mehrere Broker parallel, Duplikate werden verworfen. Der Gastgeber ist die Gegenstelle aller Mitspieler. */
 const NetP=(function(){
-  const PRE='kartenmerker-';
+  const NS='kartenmerker-v2/';
+  const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://test.mosquitto.org:8081','wss://broker.hivemq.com:8884/mqtt'];
+  function rid(){return Math.random().toString(36).slice(2,10)+Math.random().toString(36).slice(2,6);}
   function mkBus(){const h={};return {on:function(t,f){(h[t]=h[t]||[]).push(f);return function(){h[t]=(h[t]||[]).filter(function(x){return x!==f;});};},fire:function(t,d){(h[t]||[]).slice().forEach(function(f){try{f({data:d});}catch(e){}});}};}
+  /* Mehrere Broker gleichzeitig; open() erfüllt sich beim ersten verbundenen Broker. */
+  function Link(will,onMsg){
+    const subs=new Set(),seen=[],seenSet=new Set(),cl=[];let closed=false,upN=0,openRes=null,openRej=null,failN=0;
+    const opened=new Promise(function(a,b){openRes=a;openRej=b;});
+    function dedupe(id){if(seenSet.has(id))return false;seenSet.add(id);seen.push(id);if(seen.length>800){seenSet.delete(seen.shift());}return true;}
+    BROKERS.forEach(function(url){
+      let c;
+      try{
+        c=mqtt.connect(url,{clientId:'km-'+rid(),clean:true,keepalive:30,reconnectPeriod:2000,connectTimeout:10000,will:will?{topic:will.topic,payload:will.payload,qos:1}:undefined});
+      }catch(e){failN++;if(failN>=BROKERS.length)openRej(new Error('mqtt'));return;}
+      const o={c:c,up:false};cl.push(o);
+      c.on('connect',function(){
+        o.up=true;upN++;openRes();
+        subs.forEach(function(t){c.subscribe(t,{qos:1});});
+      });
+      c.on('close',function(){if(o.up){o.up=false;upN--;}});
+      c.on('error',function(){});
+      c.on('message',function(topic,buf){
+        let m;try{m=JSON.parse(buf.toString());}catch(e){return;}
+        if(!m||typeof m.i!=='string'||!dedupe(m.i))return;
+        if(!closed)onMsg(topic,m);
+      });
+    });
+    setTimeout(function(){if(!upN)openRej(new Error('keine Verbindung zu den Vermittlungsservern'));},15000);
+    return {
+      opened:opened,
+      sub:function(t){if(subs.has(t))return Promise.resolve();subs.add(t);const ps=cl.filter(function(o){return o.up;}).map(function(o){return new Promise(function(r){o.c.subscribe(t,{qos:1},function(){r();});setTimeout(r,4000);});});return Promise.all(ps).then(function(){});},
+      pub:function(t,msg){msg.i=rid();const s=JSON.stringify(msg);cl.forEach(function(o){if(o.up){try{o.c.publish(t,s,{qos:1});}catch(e){}}});return Promise.resolve();},
+      close:function(){closed=true;cl.forEach(function(o){try{o.c.end(true);}catch(e){}});},
+      up:function(){return upN;}
+    };
+  }
   function host(code){return new Promise(function(res,rej){
-    const peer=new Peer(PRE+code);const bus=mkBus();const conns={};const toks=new Map();const cbs=[];let settled=false;
+    const base=NS+code+'/';const bus=mkBus();const cid2tok={};const conns={};const cbs=[];
     function notify(joined,left){const peers=Object.keys(conns).map(function(t){return {presence:{tok:t}};});cbs.forEach(function(f){try{f({peers:peers,joined:joined,updated:[],left:left});}catch(e){}});}
+    function drop(tok){if(tok&&conns[tok]){delete conns[tok];notify([],[{presence:{tok:tok}}]);}}
+    const link=Link(null,function(topic,m){
+      if(m.t==='__bye'){const k=m.d&&m.d.cid;const tok=cid2tok[k];delete cid2tok[k];drop(tok);return;}
+      if(typeof m.t!=='string')return;
+      const d=m.d;
+      if(d&&typeof d.tok==='string'&&d.tok.length<40){
+        if(m.c)cid2tok[m.c]=d.tok;
+        if(!conns[d.tok]){conns[d.tok]=true;notify([{presence:{tok:d.tok}}],[]);}
+      }
+      if(m.t==='hello')return;
+      bus.fire(m.t,d);
+    });
     const rm={
       on:bus.on,
       emit:function(t,d){
         const msg={t:t,d:d};
-        if(d&&d.to==='*')Object.keys(conns).forEach(function(k){try{conns[k].send(msg);}catch(e){}});
-        else if(d&&conns[d.to]){try{conns[d.to].send(msg);}catch(e){}}
+        if(d&&d.to==='*')return link.pub(base+'all',msg);
+        if(d&&typeof d.to==='string')return link.pub(base+'c/'+d.to,msg);
         return Promise.resolve();
       },
       presence:function(){return Promise.resolve();},
       onPeers:function(f){cbs.push(f);return function(){const i=cbs.indexOf(f);if(i>=0)cbs.splice(i,1);};},
-      leave:function(){try{peer.destroy();}catch(e){}}
+      leave:function(){link.close();}
     };
-    peer.on('open',function(){settled=true;res(rm);});
-    peer.on('error',function(e){if(!settled)rej(e);});
-    peer.on('connection',function(c){
-      c.on('data',function(m){
-        if(!m||typeof m.t!=='string')return;
-        const d=m.d;
-        if(d&&typeof d.tok==='string'&&d.tok.length<40){
-          if(toks.get(c)!==d.tok){toks.set(c,d.tok);conns[d.tok]=c;notify([{presence:{tok:d.tok}}],[]);}
-        }
-        if(m.t==='hello')return;
-        bus.fire(m.t,d);
-      });
-      c.on('close',function(){
-        const tok=toks.get(c);toks.delete(c);
-        if(tok&&conns[tok]===c){delete conns[tok];notify([],[{presence:{tok:tok}}]);}
-      });
-    });
+    link.opened.then(function(){return link.sub(base+'h');}).then(function(){res(rm);},function(e){link.close();rej(e);});
   });}
   function client(code){return new Promise(function(res,rej){
-    const peer=new Peer();const bus=mkBus();let conn=null,pend=null,settled=false;
-    function connect(){
-      if(conn&&conn.open)return Promise.resolve(conn);
-      if(pend)return pend;
-      pend=new Promise(function(ok,no){
-        const c=peer.connect(PRE+code,{reliable:true});
-        const to=setTimeout(function(){try{c.close();}catch(e){}no(new Error('timeout'));},7000);
-        c.on('open',function(){
-          clearTimeout(to);conn=c;
-          c.on('data',function(m){if(m&&typeof m.t==='string')bus.fire(m.t,m.d);});
-          c.on('close',function(){if(conn===c)conn=null;});
-          ok(c);
-        });
-        c.on('error',function(e){clearTimeout(to);no(e);});
-      });
-      const clear=function(){pend=null;};
-      pend.then(clear,clear);
-      return pend;
-    }
+    const base=NS+code+'/';const bus=mkBus();const cid=rid();
+    const link=Link({topic:base+'h',payload:JSON.stringify({i:'w'+cid,t:'__bye',d:{cid:cid}})},function(topic,m){
+      if(typeof m.t==='string')bus.fire(m.t,m.d);
+    });
+    let tokSub=null;
     const rm={
       on:bus.on,
-      emit:function(t,d){return connect().then(function(c){c.send({t:t,d:d});});},
+      emit:function(t,d){
+        const go=function(){return link.pub(base+'h',{t:t,d:d,c:cid});};
+        if(d&&typeof d.tok==='string'&&d.tok!==tokSub){tokSub=d.tok;return link.sub(base+'c/'+d.tok).then(go);}
+        return go();
+      },
       presence:function(){return Promise.resolve();},
       onPeers:function(){return function(){};},
-      leave:function(){try{peer.destroy();}catch(e){}}
+      leave:function(){try{link.pub(base+'h',{t:'__bye',d:{cid:cid},c:cid});}catch(e){}setTimeout(function(){link.close();},300);}
     };
-    peer.on('open',function(){settled=true;res(rm);});
-    peer.on('error',function(e){if(!settled)rej(e);});
+    link.opened.then(function(){return link.sub(base+'all');}).then(function(){res(rm);},function(e){link.close();rej(e);});
   });}
   return {host:host,client:client};
 })();
@@ -1570,7 +1589,7 @@ const NetP=(function(){
     NET.timer=setInterval(function(){
       if(!NET.hasView){
         NET.tries++;
-        if(NET.tries>5){goHome('Keine Partie mit diesem Code gefunden. Prüfe den Code und ob der Gastgeber die Partie offen hat.');LS.del('km-sess');return;}
+        if(NET.tries>10){goHome('Keine Partie mit diesem Code gefunden. Prüfe den Code und ob der Gastgeber die Partie offen hat.');LS.del('km-sess');return;}
       }
       sendJoin();
     },NET.hasView?8000:2000);
@@ -1637,7 +1656,7 @@ const NetP=(function(){
   const savedName=LS.get('km-name');if(savedName)$('#pname').value=savedName;
 
   (async function(){
-    NET.lobby=(typeof Peer==='function')?NetP:null;
+    NET.lobby=(typeof mqtt==='object'&&mqtt&&typeof mqtt.connect==='function')?NetP:null;
     if(NET.lobby){
       $('#netNote').textContent='Erstelle eine Partie und gib den Code weiter. Deine Freunde öffnen einfach diese Seite, ein Konto brauchen sie nicht. Der Gastgeber lässt die Seite während des Spiels offen.';
       $('#createBtn').disabled=false;$('#joinBtn').disabled=false;
